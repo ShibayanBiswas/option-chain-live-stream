@@ -9,7 +9,7 @@ npm run typecheck
 npm run build
 ```
 
-Unit tests cover column sets, expiry cutoff, session text, the Anand Rathi filter, Greeks, the stream rule that an unchanged book sends no second chain, and the BSE fallback: no expired expiry from the snapshot, no old prices under another expiry, the last live book preferred over the snapshot, and live data again as soon as BSE answers.
+Unit tests cover column sets, expiry cutoff, session text, the Anand Rathi filter, Greeks, the stream rule that an unchanged book sends no second chain, and the BSE fallback: no expired expiry from the snapshot, no old prices under another expiry, the last live book preferred over the snapshot, and live data again as soon as BSE answers. The stream hub tests check that several viewers of one book share one upstream loop and one NSE socket, that a late viewer gets the current book without another pull, and that the loop stops with the last viewer.
 
 ## API
 

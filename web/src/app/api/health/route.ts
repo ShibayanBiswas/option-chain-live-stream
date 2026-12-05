@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { chainCacheStats } from "@/lib/chain-cache";
 import { hostBreaker } from "@/lib/http";
 import { getNseMarketStatus } from "@/lib/nse";
+import { streamHub } from "@/lib/stream-hub";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,6 +18,8 @@ export async function GET() {
       latencyMs: Date.now() - started,
       nse: market,
       cache: chainCacheStats(),
+      // One entry per book being streamed in this instance: viewers sharing it and upstream pulls so far.
+      streams: streamHub().stats(),
       breakers: {
         nse: hostBreaker("www.nseindia.com"),
         bse: hostBreaker("api.bseindia.com"),

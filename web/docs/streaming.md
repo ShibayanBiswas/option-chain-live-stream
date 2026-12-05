@@ -10,10 +10,11 @@
 4. Custom view uses `/api/stream/multi` for the extra expiries. Each frame is last price and change only, then a cell patch. It does not poll `/api/chain`.
 5. `rotate` fires before the 60 second function limit, and the client reconnects.
 6. Event ids increase. The browser is told `retry: 3000`. A client ignores an id older than the last one it applied.
+7. Every stream of the same book in a function instance subscribes to one shared poller (`src/lib/stream-hub.ts`). A stream that joins late gets the current book as its `chain`, then the same patches as the others. Event ids, heartbeats and `rotate` stay per connection. The poller, and its socket, stop when the last stream of the book closes.
 
 While the market is open the stream asks the exchange again every 500ms when the exchange timestamp moved, and waits 3 seconds when it did not. A chain younger than 400ms is reused. While the market is closed the server keeps the chain it already sent and checks the session about once a minute. BSE uses the same 09:15–15:30 IST derivatives session when its payload has no market-status field.
 
-NSE prices use `wss://streamer.nseindia.com/streams/fo/mbp`. On 25 Nov 2026, during market hours, that socket completed the handshake and sent a few hundred frames in about 12 seconds, with the timestamp moving every second. A frame carries the last price, change, bid, ask and volume. It does not carry open interest or IV, so those still come from the option-chain API about every 30 seconds. If the socket sends nothing, the stream falls back to that API. BSE has no equivalent socket here, so SENSEX stays on the BSE chain API. The chip says WebSocket only after a frame has updated the book.
+NSE prices use `wss://streamer.nseindia.com/streams/fo/mbp`, one socket per book per instance. On 25 Nov 2026, during market hours, that socket completed the handshake and sent a few hundred frames in about 12 seconds, with the timestamp moving every second. A frame carries the last price, change, bid, ask and volume. It does not carry open interest or IV, so those still come from the option-chain API about every 30 seconds. If the socket sends nothing, the stream falls back to that API and tries the socket again about every 50 seconds while the market is open. BSE has no equivalent socket here, so SENSEX stays on the BSE chain API. The chip says WebSocket only after a frame has updated the book.
 
 ## Client
 
