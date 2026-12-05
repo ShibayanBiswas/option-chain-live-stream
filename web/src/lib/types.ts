@@ -54,6 +54,8 @@ export type OptionChainSnapshot = {
   stale?: boolean;
   asOf?: string | null;
   expiryIso?: string | null;
+  /** Set only when BSE refused the live request: why this is not a live book. */
+  notice?: string | null;
 };
 
 export type Instrument = {

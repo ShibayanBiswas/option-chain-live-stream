@@ -1,7 +1,7 @@
 import bundledCache from "@/data/bse-cache.json";
 
 import { buildTotals } from "./analytics";
-import { expiryIso, toIstIso } from "./expiry";
+import { expiryIso, isListedExpiryLive, toIstIso } from "./expiry";
 import { parseLooseNumber } from "./format";
 import type { ChainRow, OptionChainSnapshot, OptionQuote } from "./types";
 
@@ -65,43 +65,71 @@ export function listCachedBse(): Array<{ symbol: string; scrip: number }> {
     .filter((row) => row.symbol && row.scrip > 0);
 }
 
-export function getBseCachedChain(symbol: string, expiry?: string): OptionChainSnapshot | null {
+const MONTH = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "2026-11-23T20:41:00+05:30" → "23 Nov 2026, 20:41 IST" */
+export function savedLabel(istIso: string): string {
+  const m = istIso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return istIso;
+  return `${m[3]} ${MONTH[Number(m[2]) - 1]} ${m[1]}, ${m[4]}:${m[5]} IST`;
+}
+
+/**
+ * The bundled snapshot, served only when BSE refuses the live request.
+ * Expiries that have stopped trading are dropped. The snapshot holds the strikes
+ * of one expiry; they are shown only while that expiry still trades and is the
+ * one asked for. Otherwise the book comes back empty, with no spot, and `notice`
+ * says why — never old prices under a later expiry.
+ */
+export function getBseCachedChain(symbol: string, expiry?: string, now = new Date()): OptionChainSnapshot | null {
   const started = Date.now();
   const cache = loadCache();
   const entry = cache?.[symbol.toUpperCase()];
   if (!entry?.rows?.length) return null;
 
-  const selected =
-    expiry && entry.expiries.includes(expiry) ? expiry : entry.expiry;
+  const listed = entry.expiries?.length ? entry.expiries : [entry.expiry];
+  const expiries = listed.filter((raw) => isListedExpiryLive(raw, now));
+  const selected = expiry && expiries.includes(expiry) ? expiry : (expiries[0] ?? "");
+  const hasBook = selected !== "" && selected === entry.expiry;
 
-  // Cache currently stores one expiry window (nearest). If another expiry requested, still return nearest with note in timestamp.
-  const rows: ChainRow[] = entry.rows
-    .map((row) => {
-      const strike = parseLooseNumber(row.Strike_Price1 ?? row.Strike_Price);
-      if (strike === null) return null;
-      return { strike, ce: mapCe(row), pe: mapPe(row) };
-    })
-    .filter((r): r is ChainRow => r !== null)
-    .sort((a, b) => a.strike - b.strike);
+  const rows: ChainRow[] = hasBook
+    ? entry.rows
+        .map((row) => {
+          const strike = parseLooseNumber(row.Strike_Price1 ?? row.Strike_Price);
+          if (strike === null) return null;
+          return { strike, ce: mapCe(row), pe: mapPe(row) };
+        })
+        .filter((r): r is ChainRow => r !== null)
+        .sort((a, b) => a.strike - b.strike)
+    : [];
 
-  const spot = parseLooseNumber(entry.spot) ?? parseLooseNumber(entry.rows[0]?.UlaValue);
+  const spot = hasBook ? (parseLooseNumber(entry.spot) ?? parseLooseNumber(entry.rows[0]?.UlaValue)) : null;
+  const savedAt = entry.ason?.DT_TM?.trim() || entry.fetchedAt || "";
+  const timestamp = toIstIso(savedAt);
+  const saved = savedLabel(timestamp);
+  const notice = hasBook
+    ? `BSE live data unavailable — snapshot from ${saved}`
+    : selected
+      ? `BSE live data unavailable — the snapshot from ${saved} has no strikes for ${selected}`
+      : `BSE live data unavailable — the snapshot from ${saved} has no expiry left to trade`;
 
   return {
     exchange: "BSE",
     symbol: entry.symbol,
     segment: "INDEX",
     expiry: selected,
-    expiryIso: expiryIso(selected),
-    expiries: entry.expiries?.length ? entry.expiries : [entry.expiry],
+    expiryIso: selected ? expiryIso(selected) : null,
+    expiries,
     spot,
-    timestamp: toIstIso(entry.ason?.DT_TM?.trim() || entry.fetchedAt || ""),
+    timestamp,
     rows,
     totals: buildTotals(rows, spot),
     latencyMs: Date.now() - started,
     source: "bse",
     marketOpen: false,
     stale: true,
-    asOf: entry.ason?.DT_TM?.trim() || entry.fetchedAt || null,
+    asOf: savedAt || null,
     feed: "rest",
+    notice,
   };
 }

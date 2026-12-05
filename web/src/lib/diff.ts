@@ -92,13 +92,23 @@ export type StreamEvent =
   | { type: "patch"; patch: ChainPatch }
   | { type: "idle" };
 
-/** First book is a chain. An unchanged book sends nothing. A changed book sends a patch. */
+/**
+ * First book is a chain. An unchanged book sends nothing. A changed book sends a patch.
+ * A patch does not carry `stale` or `notice`, so a book that goes live or falls back is sent whole.
+ */
 export function nextStreamEvent(
   previous: OptionChainSnapshot | null,
   next: OptionChainSnapshot,
   full: boolean,
 ): StreamEvent {
-  if (full || !previous || previous.symbol !== next.symbol || previous.expiry !== next.expiry) {
+  if (
+    full ||
+    !previous ||
+    previous.symbol !== next.symbol ||
+    previous.expiry !== next.expiry ||
+    Boolean(previous.stale) !== Boolean(next.stale) ||
+    (previous.notice ?? null) !== (next.notice ?? null)
+  ) {
     return { type: "chain", snapshot: next };
   }
   const patch = diffChain(previous, next);

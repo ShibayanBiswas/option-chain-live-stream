@@ -3,7 +3,6 @@
  * Run: npm run verify:accuracy
  */
 import { spawn } from "node:child_process";
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -322,6 +321,15 @@ async function main() {
       }
       throw err;
     }
+    if (snap.notice) {
+      // BSE refused: the desk must not pass old prices off under a live expiry.
+      const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+      assert(!snap.expiryIso || snap.expiryIso >= today, `${item.symbol}: fallback serves expired expiry ${snap.expiryIso}`);
+      assert(snap.stale === true, `${item.symbol}: fallback book was not marked stale`);
+      blocked.push(item.symbol);
+      console.log(`· ${item.exchange}:${item.symbol} ${snap.notice} (rows=${snap.rows.length})`);
+      continue;
+    }
     const kpi = checkBook(snap);
     let source = "desk";
     let compared = 0;
@@ -340,18 +348,7 @@ async function main() {
         compared = compareBse(snap, raw.chain);
         source = "BSE live";
       } catch (err) {
-        if (!snap.stale) {
-          source = `desk live; direct BSE read failed (${err.message})`;
-        } else {
-          const cache = JSON.parse(fs.readFileSync(new URL("../src/data/bse-cache.json", import.meta.url), "utf8"));
-          const entry = cache[item.symbol];
-          assert(entry, `${item.symbol}: BSE denied and no cache (${err.message})`);
-          assert(snap.stale === true, `${item.symbol}: cached book was not marked stale`);
-          assert(close(snap.spot, entry.spot, 0.05), `${item.symbol}: spot ${snap.spot} != cache ${entry.spot}`);
-          assert(snap.expiry === entry.expiry, `${item.symbol}: expiry ${snap.expiry} != cache ${entry.expiry}`);
-          assert(snap.rows.length === entry.rows.length, `${item.symbol}: rows ${snap.rows.length} != cache ${entry.rows.length}`);
-          source = `BSE cache ${entry.ason?.DT_TM || entry.fetchedAt} (${err.message})`;
-        }
+        source = `desk ${snap.stale ? "stale" : "live"}; direct BSE read failed (${err.message})`;
       }
     }
     const events = await readStream(item.symbol, item.exchange, item.segment);
@@ -360,7 +357,7 @@ async function main() {
     );
   }
   if (blocked.length) {
-    console.log(`\nBSE blocked with no cache: ${blocked.join(", ")}. NSE contracts matched.`);
+    console.log(`\nBSE live data unavailable for: ${blocked.join(", ")}. NSE contracts matched.`);
   }
   console.log("\nListed contracts that the exchanges returned match the desk.");
 }

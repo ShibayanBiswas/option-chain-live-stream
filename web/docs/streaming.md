@@ -6,7 +6,7 @@
 
 1. The first `heartbeat` is sent after the first snapshot, then again every 10 seconds. It carries the session from that snapshot. A heartbeat does not move the data-age clock.
 2. The first book is `chain`.
-3. A changed cell is a `patch` of `[strike, side, field, value]` tuples. An unchanged book sends nothing.
+3. A changed cell is a `patch` of `[strike, side, field, value]` tuples. An unchanged book sends nothing. A book that turns stale or live, or whose `notice` changes, is sent as a whole `chain`, because a patch does not carry those fields.
 4. Custom view uses `/api/stream/multi` for the extra expiries. Each frame is last price and change only, then a cell patch. It does not poll `/api/chain`.
 5. `rotate` fires before the 60 second function limit, and the client reconnects.
 6. Event ids increase. The browser is told `retry: 3000`. A client ignores an id older than the last one it applied.

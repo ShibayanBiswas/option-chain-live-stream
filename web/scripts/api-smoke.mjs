@@ -90,6 +90,14 @@ await check("SENSEX chain when BSE reachable", async () => {
     return;
   }
   assert(ok, `sensex ${json?.error || status}`);
+  if (json.notice) {
+    // BSE refused: the snapshot state must carry no expired expiry.
+    const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
+    assert(!json.expiryIso || json.expiryIso >= today, `fallback serves expired expiry ${json.expiryIso}`);
+    assert(json.stale === true, "fallback book not marked stale");
+    console.log(`skip SENSEX live rows: ${json.notice}`);
+    return;
+  }
   assert(Array.isArray(json.rows) && json.rows.length > 0, "sensex rows");
 });
 

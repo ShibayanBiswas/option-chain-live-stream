@@ -8,7 +8,7 @@ Two groups: **Indices** and **Equity**.
 
 The desk itself shows only NIFTY 50 under NSE and SENSEX under BSE, whatever the scope. The sidebar, Ctrl/Cmd+K search, and the remembered last contract all use that same list. Do not bring the other indices back to the desk.
 
-If BSE discovery fails, the last cached index list is served and the universe is marked stale. There is no hard-coded SENSEX contract code.
+If BSE discovery fails, the index list from the saved snapshot (`src/data/bse-cache.json`, names and contract codes only) is served and the universe is marked stale. There is no hard-coded SENSEX contract code.
 
 ## Equity
 

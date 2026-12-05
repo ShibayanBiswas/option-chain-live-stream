@@ -22,6 +22,8 @@ Gold is high volume, blue is low volume, grey is zero volume. A green flash is a
 
 Spot Focus keeps the 18 strikes below the at-the-money strike and the 18 above it. On an index those are the 100-point strikes. Anand Rathi Wealth keeps every listed strike. All Strikes shows the whole book. Strike numbers sit in the centre of the column. Premiums, bids, asks, changes and the spot show two decimals. A real zero is `0.00`. A missing value is an em dash. Open interest and volume stay in lakh and crore. Jump to spot scrolls Custom and the option chain. The page itself does not scroll.
 
+When BSE live data is unavailable, an amber line above the summary cards says so and names the snapshot date, for example "BSE live data unavailable — the snapshot from 23 Nov 2026, 20:41 IST has no strikes for 10 Dec 2026". With no strikes to show, the board says "No BSE strikes to show. The book opens here as soon as BSE answers." instead of old prices.
+
 The feed chip reads the exchange timestamp: `Updated HH:MM:SS IST · Ns ago`. It turns amber after 45 seconds while the market is open and red after 120 seconds. The tooltip keeps the fetch time. The label is an exchange snapshot that refreshes about every 30 seconds.
 
 ## Mobile

@@ -414,6 +414,11 @@ export function Terminal() {
         {status === "error" ? (
           <p className="link-banner" role="status">Connection lost · retrying</p>
         ) : null}
+        {sameBook && snapshot?.notice ? (
+          <p className="link-banner" role="status" data-testid="book-notice">
+            {snapshot.notice}
+          </p>
+        ) : null}
         <div className="kpi-row">
           <Kpi index={0} label="PCR" value={snapshot?.totals.pcr != null ? snapshot.totals.pcr.toFixed(2) : "—"} />
           <Kpi
@@ -435,7 +440,9 @@ export function Terminal() {
           </button>
         </div>
         <div className="board">
-          {snapshot && view === "custom" ? (
+          {snapshot && snapshot.notice && snapshot.rows.length === 0 ? (
+            <div className="board-wait">No BSE strikes to show. The book opens here as soon as BSE answers.</div>
+          ) : snapshot && view === "custom" ? (
             <CustomLtpBoard
               symbol={selected?.symbol ?? snapshot.symbol}
               exchange={selected?.exchange ?? snapshot.exchange}

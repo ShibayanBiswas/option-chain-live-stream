@@ -47,6 +47,7 @@ export const chainSnapshotSchema = z.object({
   stale: z.boolean().optional(),
   asOf: z.string().nullable().optional(),
   expiryIso: z.string().nullable().optional(),
+  notice: z.string().nullable().optional(),
 });
 
 export function assertBookShape(input: {

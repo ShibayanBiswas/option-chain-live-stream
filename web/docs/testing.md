@@ -9,7 +9,7 @@ npm run typecheck
 npm run build
 ```
 
-Unit tests cover column sets, expiry cutoff, session text, the Anand Rathi filter, Greeks, and the stream rule that an unchanged book sends no second chain.
+Unit tests cover column sets, expiry cutoff, session text, the Anand Rathi filter, Greeks, the stream rule that an unchanged book sends no second chain, and the BSE fallback: no expired expiry from the snapshot, no old prices under another expiry, the last live book preferred over the snapshot, and live data again as soon as BSE answers.
 
 ## API
 
@@ -20,9 +20,9 @@ npm run test:api
 npm run verify:accuracy
 ```
 
-`test:api` checks health, an index list of exactly NSE NIFTY and BSE SENSEX, equities limited to Anand Rathi Wealth, a NIFTY chain with an unexpired expiry and an IST timestamp, the Anand Rathi Wealth chain, and SENSEX when BSE answers.
+`test:api` checks health, an index list of exactly NSE NIFTY and BSE SENSEX, equities limited to Anand Rathi Wealth, a NIFTY chain with an unexpired expiry and an IST timestamp, the Anand Rathi Wealth chain, and SENSEX when BSE answers. When BSE does not, it checks that the fallback is stale and has no expired expiry.
 
-`verify:accuracy` compares the desk with the exchange for the contracts it can reach. A BSE block is reported as the cached book, not as a live print.
+`verify:accuracy` compares the desk with the exchange for the contracts it can reach. A BSE block is reported with the desk's notice, not as a live print, and the fallback must carry no expired expiry.
 
 ## Browser
 

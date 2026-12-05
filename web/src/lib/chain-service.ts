@@ -1,7 +1,8 @@
 import { BseBlockedError, getBseOptionChain } from "./bse";
 import { derivativesSessionOpen } from "./session";
-import { getBseCachedChain } from "./bse-cache";
+import { getBseCachedChain, savedLabel } from "./bse-cache";
 import { chainCacheKey, coalesceChain, readChainCache, recordPcr, writeChainCache } from "./chain-cache";
+import { isListedExpiryLive } from "./expiry";
 import { getNseOptionChain } from "./nse";
 import { resolveInstrument } from "./universe";
 import type { OptionChainSnapshot } from "./types";
@@ -38,7 +39,8 @@ async function loadFresh(params: {
       });
       return { ...live, segment: instrument.segment, marketOpen: live.marketOpen, stale: false };
     } catch (err) {
-      if (!(err instanceof BseBlockedError)) throw err;
+      // Blocked, rate-limited, breaker open or timed out: every case is "BSE live data unavailable".
+      if (!(err instanceof BseBlockedError)) console.error("bse chain", err);
       const cached = getBseCachedChain(instrument.symbol, params.expiry);
       if (!cached) throw new Error(`Chain unavailable for ${instrument.symbol}`);
       return {
@@ -70,6 +72,18 @@ export async function loadOptionChain(params: {
   return coalesceChain(key, async () => {
     try {
       const live = await loadFresh(params);
+      if (live.notice) {
+        // BSE refused. A real book this instance saw beats the bundled snapshot while its expiry trades.
+        // The snapshot is never cached, so the next request tries BSE again.
+        if (cached.value && isListedExpiryLive(cached.value.expiry)) {
+          return {
+            ...cached.value,
+            stale: true,
+            notice: `BSE live data unavailable — last live book from ${savedLabel(cached.value.timestamp)}`,
+          };
+        }
+        return live;
+      }
       writeChainCache(key, live);
       recordPcr(key, live.totals.pcr);
       return live;
