@@ -3,22 +3,45 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearChainCache } from "./chain-cache";
 import type { OptionChainSnapshot } from "./types";
 
-const bse = vi.hoisted(() => ({ live: null as OptionChainSnapshot | null, error: null as Error | null }));
+const bse = vi.hoisted(() => ({
+  live: null as OptionChainSnapshot | null,
+  error: null as Error | null,
+  calls: [] as Array<string | undefined>,
+  gate: null as Promise<void> | null,
+}));
+const nse = vi.hoisted(() => ({ calls: 0, gate: null as Promise<void> | null, error: null as Error | null }));
 
 vi.mock("./universe", () => ({
-  resolveInstrument: async () => ({ symbol: "SENSEX", label: "SENSEX", exchange: "BSE", segment: "INDEX", bseScrip: 1 }),
+  resolveInstrument: async (symbol: string) =>
+    symbol === "NIFTY"
+      ? { symbol: "NIFTY", label: "NIFTY 50", exchange: "NSE", segment: "INDEX", nseType: "Indices" }
+      : { symbol: "SENSEX", label: "SENSEX", exchange: "BSE", segment: "INDEX", bseScrip: 1 },
 }));
 
 vi.mock("./bse", () => {
   class BseBlockedError extends Error {}
   return {
     BseBlockedError,
-    getBseOptionChain: async () => {
+    // Like the exchange: no expiry asked means the nearest one that still trades.
+    getBseOptionChain: async (p: { expiry?: string }) => {
+      bse.calls.push(p.expiry);
+      if (bse.gate) await bse.gate;
       if (bse.error) throw bse.error;
-      return bse.live!;
+      const live = bse.live!;
+      const expiry = p.expiry ?? live.expiries.find((raw) => Date.parse(`${raw} 15:30 GMT+0530`) > Date.now())!;
+      return { ...live, expiry };
     },
   };
 });
+
+vi.mock("./nse", () => ({
+  getNseOptionChain: async () => {
+    nse.calls += 1;
+    if (nse.gate) await nse.gate;
+    if (nse.error) throw nse.error;
+    throw new Error("no NSE book in this test");
+  },
+}));
 
 const { loadOptionChain } = await import("./chain-service");
 
@@ -53,6 +76,11 @@ describe("BSE chain service fallback", () => {
     clearChainCache();
     bse.live = liveBook();
     bse.error = null;
+    bse.calls = [];
+    bse.gate = null;
+    nse.calls = 0;
+    nse.gate = null;
+    nse.error = null;
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -95,5 +123,87 @@ describe("BSE chain service fallback", () => {
     const book = await loadOptionChain(params);
     expect(book.notice).toBeUndefined();
     expect(book.stale).toBe(false);
+  });
+});
+
+function deferred() {
+  let release = () => {};
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+describe("chain cache: one upstream load per book", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-05T11:00:00+05:30"));
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    clearChainCache();
+    bse.live = liveBook();
+    bse.error = null;
+    bse.calls = [];
+    bse.gate = null;
+    nse.calls = 0;
+    nse.gate = null;
+    nse.error = null;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("sends one upstream request for many callers once the cache has expired", async () => {
+    await loadOptionChain(params);
+    expect(bse.calls).toHaveLength(1);
+    vi.setSystemTime(new Date("2026-12-05T11:01:00+05:30")); // past the 30 s a closed-market book stays fresh
+    const gate = deferred();
+    bse.gate = gate.promise;
+    const waiters = Array.from({ length: 6 }, () => loadOptionChain(params));
+    gate.release();
+    const books = await Promise.all(waiters);
+    expect(bse.calls).toHaveLength(2);
+    expect(new Set(books).size).toBe(1);
+  });
+
+  it("hands one rejection to every waiter and clears the entry", async () => {
+    const gate = deferred();
+    nse.gate = gate.promise;
+    nse.error = new Error("HTTP 403: Access Denied");
+    const nifty = { symbol: "NIFTY", exchange: "NSE", segment: "INDEX" };
+    const waiters = Array.from({ length: 5 }, () => loadOptionChain(nifty));
+    gate.release();
+    const results = await Promise.allSettled(waiters);
+    expect(nse.calls).toBe(1);
+    expect(results.every((r) => r.status === "rejected" && /403/.test(String(r.reason)))).toBe(true);
+    nse.gate = null;
+    await expect(loadOptionChain(nifty)).rejects.toThrow(/403/);
+    expect(nse.calls).toBe(2);
+  });
+
+  it('keys "no expiry" by the nearest expiry, so the main stream and Custom share a load', async () => {
+    await loadOptionChain(params);
+    await loadOptionChain({ ...params, expiry: "10 Dec 2026" });
+    await loadOptionChain(params);
+    expect(bse.calls).toEqual([undefined]);
+  });
+
+  it("shares in the other order too, and in flight", async () => {
+    await loadOptionChain({ ...params, expiry: "10 Dec 2026" });
+    vi.setSystemTime(new Date("2026-12-05T11:01:00+05:30"));
+    const gate = deferred();
+    bse.gate = gate.promise;
+    const both = [loadOptionChain(params), loadOptionChain({ ...params, expiry: "10 Dec 2026" })];
+    gate.release();
+    await Promise.all(both);
+    expect(bse.calls).toEqual(["10 Dec 2026", "10 Dec 2026"]);
+  });
+
+  it('moves "no expiry" to the next expiry once the nearest stops trading', async () => {
+    await loadOptionChain(params);
+    vi.setSystemTime(new Date("2026-12-10T15:31:00+05:30"));
+    const book = await loadOptionChain(params);
+    expect(bse.calls).toEqual([undefined, "17 Dec 2026"]);
+    expect(book.expiry).toBe("17 Dec 2026");
   });
 });

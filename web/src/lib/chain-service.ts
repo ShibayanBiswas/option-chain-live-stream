@@ -1,7 +1,16 @@
 import { BseBlockedError, getBseOptionChain } from "./bse";
 import { derivativesSessionOpen } from "./session";
 import { getBseCachedChain, savedLabel } from "./bse-cache";
-import { chainCacheKey, coalesceChain, readChainCache, recordPcr, writeChainCache } from "./chain-cache";
+import {
+  chainCacheKey,
+  coalesceChain,
+  listedExpiries,
+  readChainCache,
+  recordPcr,
+  rememberExpiries,
+  writeChainCache,
+} from "./chain-cache";
+import { upcomingExpiry } from "./display";
 import { isListedExpiryLive } from "./expiry";
 import { getNseOptionChain } from "./nse";
 import { resolveInstrument } from "./universe";
@@ -60,12 +69,20 @@ async function loadFresh(params: {
   });
 }
 
-export async function loadOptionChain(params: {
-  symbol: string;
-  expiry?: string;
-  exchange?: string;
-  segment?: string;
-}): Promise<OptionChainSnapshot> {
+type ChainParams = { symbol: string; expiry?: string; exchange?: string; segment?: string };
+
+/**
+ * "No expiry" means the nearest live expiry. Once a load has listed the book's expiries, key the
+ * request by that expiry, so the main stream and Custom share one cache entry and one in-flight load.
+ */
+function withNearestExpiry(params: ChainParams): ChainParams {
+  if (params.expiry) return params;
+  const nearest = upcomingExpiry(listedExpiries(chainCacheKey({ ...params, expiry: "" })), "");
+  return nearest && isListedExpiryLive(nearest) ? { ...params, expiry: nearest } : params;
+}
+
+export async function loadOptionChain(requested: ChainParams): Promise<OptionChainSnapshot> {
+  const params = withNearestExpiry(requested);
   const key = chainCacheKey(params);
   const cached = readChainCache(key);
   if (cached.hit === "fresh" && cached.value) return cached.value;
@@ -86,6 +103,9 @@ export async function loadOptionChain(params: {
       }
       writeChainCache(key, live);
       recordPcr(key, live.totals.pcr);
+      rememberExpiries(chainCacheKey({ ...params, expiry: "" }), live.expiries);
+      // A first "no expiry" load also fills its expiry's entry, which later requests are keyed by.
+      if (!params.expiry && live.expiry) writeChainCache(chainCacheKey({ ...params, expiry: live.expiry }), live);
       return live;
     } catch (err) {
       if (cached.value) return { ...cached.value, stale: true };

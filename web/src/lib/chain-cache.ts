@@ -7,6 +7,16 @@ type Entry = { at: number; value: OptionChainSnapshot };
 const store = new Map<string, Entry>();
 const inflight = new Map<string, Promise<OptionChainSnapshot>>();
 const pcrSeries = new Map<string, { t: string; pcr: number }[]>();
+/** Expiries the last live load listed, keyed by the book without its expiry. */
+const listed = new Map<string, string[]>();
+
+export function rememberExpiries(bookKey: string, expiries: string[]) {
+  listed.set(bookKey, expiries);
+}
+
+export function listedExpiries(bookKey: string): string[] {
+  return listed.get(bookKey) ?? [];
+}
 
 export function chainCacheKey(parts: {
   symbol: string;
@@ -79,4 +89,5 @@ export function clearChainCache() {
   store.clear();
   inflight.clear();
   pcrSeries.clear();
+  listed.clear();
 }
