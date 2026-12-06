@@ -20,3 +20,6 @@ Thumbs.db
 # keep bundled BSE fallback
 !web/src/data/bse-cache.json
 !web/data/bse-cache.json
+
+# Local browser-tool output (Playwright MCP); never committed
+.playwright-mcp/
