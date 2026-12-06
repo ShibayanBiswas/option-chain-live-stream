@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { atmIv, buildTotals, computeMaxPain, computePCR, findAtmStrike } from "./analytics";
-import { canonicalTapeSymbol, describeExpiry, displayName, groupExpiries, matchTape } from "./display";
+import { describeExpiry, displayName, groupExpiries, matchTape } from "./display";
 import { applyPatch, diffChain, nextStreamEvent } from "./diff";
 import type { ChainRow, OptionChainSnapshot, OptionQuote } from "./types";
 
@@ -75,8 +75,6 @@ describe("expiries", () => {
         { symbol: "ANANDRATHI", exchange: "BSE", last: 11 },
       ], "BSE")?.last,
     ).toBe(11);
-    expect(canonicalTapeSymbol("NIFTY BANK")).toBe("BANKNIFTY");
-    expect(canonicalTapeSymbol("NIFTY MID SELECT")).toBe("MIDCPNIFTY");
     const info = describeExpiry("26-Nov-2026", now);
     expect(info?.days).toBe(2);
     expect(info?.bucket).toBe("monthly");

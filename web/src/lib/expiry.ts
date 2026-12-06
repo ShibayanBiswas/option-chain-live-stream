@@ -131,9 +131,3 @@ export function toIstIso(value: string, fallback = new Date()): string {
   const day = String(date.day).padStart(2, "0");
   return `${date.year}-${month}-${day}T${hour}:${minute}:${second}+05:30`;
 }
-
-export function istClockLabel(value: string): string {
-  const iso = toIstIso(value);
-  const match = iso.match(/T(\d{2}):(\d{2})/);
-  return match ? `${match[1]}:${match[2]} IST` : value;
-}

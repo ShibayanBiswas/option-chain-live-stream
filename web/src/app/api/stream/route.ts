@@ -1,4 +1,4 @@
-import { publicChainError } from "@/lib/chain-service";
+import { ChainRequestError, publicChainError, resolveChainParams, type ResolvedChain } from "@/lib/chain-service";
 import { streamHub, type Subscription } from "@/lib/stream-hub";
 
 export const runtime = "nodejs";
@@ -10,6 +10,7 @@ export const maxDuration = 60;
  * Open interest and IV still come from the option-chain API. BSE stays on that API.
  * Every connection to the same book shares one poller and one socket in this function instance
  * (src/lib/stream-hub.ts). Each connection keeps its own event ids, heartbeat and rotate.
+ * The book is resolved first: an unknown name or unlisted expiry is a 400 and opens no feed.
  */
 
 const ROTATE_AFTER_MS = 50_000;
@@ -26,6 +27,20 @@ export async function GET(req: Request) {
       status: 400,
       headers: { "Content-Type": "application/json" },
     });
+  }
+
+  let book: ResolvedChain | null = null;
+  let setupError: unknown = null;
+  try {
+    book = await resolveChainParams({ symbol, expiry, exchange, segment });
+  } catch (err) {
+    if (err instanceof ChainRequestError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    setupError = err;
   }
 
   const encoder = new TextEncoder();
@@ -64,9 +79,24 @@ export async function GET(req: Request) {
         });
       };
 
+      // A failure asks the browser to wait 10 s before reconnecting, so an outage does not draw a storm.
+      const fail = (err: unknown) => {
+        failed = true;
+        if (!closed) controller.enqueue(encoder.encode("retry: 10000\n\n"));
+        send("notice", { message: publicChainError(err) });
+        finish();
+      };
+
+      if (!book) {
+        fail(setupError);
+        closed = true;
+        controller.close();
+        return;
+      }
+
       controller.enqueue(encoder.encode("retry: 3000\n\n"));
       subscription = streamHub().subscribe(
-        { symbol, expiry, exchange, segment },
+        book,
         (event, data) => {
           send(event, data);
           // The first heartbeat follows the first book, then one every 10 seconds.
@@ -80,11 +110,7 @@ export async function GET(req: Request) {
             });
           }
         },
-        (err) => {
-          failed = true;
-          send("notice", { message: publicChainError(err) });
-          finish();
-        },
+        fail,
       );
 
       try {

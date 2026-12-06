@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,19 +10,23 @@ export type HttpResult = {
   cookies: string;
 };
 
-const JAR_PATH = path.join(os.tmpdir(), `ocls-nse-jar-${process.pid}.txt`);
-
 function curlBin(): string {
   return process.platform === "win32" ? "curl.exe" : "curl";
 }
 
 /**
  * Node fetch is undici. NSE/Akamai often resets that TLS handshake, so curl
- * remains the last resort after a short undici attempt. Cookies live in memory
- * per host. Curl still writes a jar because the curl binary cannot see the
- * in-memory jar. Concurrency is capped per host.
+ * remains the last resort after a short undici attempt, when the runtime has a
+ * curl binary. Cookies live in memory per host; each curl call gets them on the
+ * command line and writes any new ones to a jar file of its own.
+ * Concurrency is capped per host, the queue behind it is capped too, and a whole
+ * call (queue wait and retries) has one deadline that fits a serverless request.
  */
 const HOST_LIMIT = 3;
+const MAX_WAITING = 24;
+const CALL_DEADLINE_MS = 12_000;
+const FETCH_TIMEOUT_MS = 5_000;
+const CURL_TIMEOUT_MS = 6_000;
 const slots = new Map<string, number>();
 const waiters = new Map<string, Array<() => void>>();
 const memoryCookies = new Map<string, string>();
@@ -29,8 +34,9 @@ const breaker = new Map<string, { failures: number; openUntil: number }>();
 
 async function withHostSlot<T>(host: string, run: () => Promise<T>): Promise<T> {
   while ((slots.get(host) ?? 0) >= HOST_LIMIT) {
+    const queue = waiters.get(host) ?? [];
+    if (queue.length >= MAX_WAITING) throw new Error(`upstream busy: ${host}`);
     await new Promise<void>((resolve) => {
-      const queue = waiters.get(host) ?? [];
       queue.push(resolve);
       waiters.set(host, queue);
     });
@@ -61,13 +67,28 @@ export function hostBreaker(host: string): { open: boolean; failures: number } {
   return { open: Boolean(row && row.openUntil > Date.now()), failures: row?.failures ?? 0 };
 }
 
+let curlCheck: Promise<boolean> | null = null;
+
+/** Whether this runtime has a working curl binary. Checked once per instance. */
+export function curlAvailable(): Promise<boolean> {
+  curlCheck ??= new Promise<boolean>((resolve) => {
+    try {
+      const child = spawn(curlBin(), ["--version"], { windowsHide: true, stdio: "ignore" });
+      child.on("error", () => resolve(false));
+      child.on("exit", (code) => resolve(code === 0));
+    } catch {
+      resolve(false);
+    }
+  });
+  return curlCheck;
+}
+
 function execCurl(args: string[]): Promise<{ stdout: string; code: number }> {
   return new Promise((resolve, reject) => {
     const child = spawn(curlBin(), args, { windowsHide: true });
     const out: Buffer[] = [];
-    const err: Buffer[] = [];
     child.stdout.on("data", (d) => out.push(d));
-    child.stderr.on("data", (d) => err.push(d));
+    child.stderr.resume();
     child.on("error", reject);
     child.on("exit", (code) => {
       resolve({
@@ -79,23 +100,21 @@ function execCurl(args: string[]): Promise<{ stdout: string; code: number }> {
 }
 
 /** Pair name=value from each Set-Cookie. Do not split the header on commas: Expires dates contain them. */
-export function joinSetCookies(headers: { getSetCookie?: () => string[]; get(name: string): string | null }): string {
-  const listed = headers.getSetCookie?.() ?? [];
-  const lines = listed.length > 0 ? listed : [];
-  return lines
+export function joinSetCookies(headers: { getSetCookie?: () => string[] }): string {
+  return (headers.getSetCookie?.() ?? [])
     .map((line) => line.split(";")[0]?.trim() ?? "")
     .filter(Boolean)
     .join("; ");
 }
 
-async function fetchOnce(url: string, headers: Record<string, string>, host: string): Promise<HttpResult> {
+async function fetchOnce(url: string, headers: Record<string, string>, host: string, timeoutMs: number): Promise<HttpResult> {
   const cookie = memoryCookies.get(host);
   const response = await fetch(url, {
     headers: {
       ...headers,
       ...(cookie ? { cookie } : {}),
     },
-    signal: AbortSignal.timeout(5_000),
+    signal: AbortSignal.timeout(timeoutMs),
     redirect: "follow",
   });
   const setCookie = joinSetCookies(response.headers);
@@ -115,11 +134,14 @@ export async function httpsGet(
   if (gate && gate.openUntil > Date.now()) {
     throw new Error(`breaker open for ${host}`);
   }
+  const deadline = Date.now() + CALL_DEADLINE_MS;
+  const left = () => deadline - Date.now();
+  const canCurl = await curlAvailable();
   return withHostSlot(host, async () => {
     let lastError: unknown;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 3 && left() > 500; attempt += 1) {
       try {
-        const viaFetch = await fetchOnce(url, headers, host);
+        const viaFetch = await fetchOnce(url, headers, host, Math.min(FETCH_TIMEOUT_MS, left()));
         if (viaFetch.status === 403 || viaFetch.status === 429 || viaFetch.status >= 500) {
           throw new Error(`HTTP ${viaFetch.status}`);
         }
@@ -128,34 +150,37 @@ export async function httpsGet(
         return viaFetch;
       } catch (err) {
         lastError = err;
-        try {
-          const viaCurl = await curlGet(url, headers);
-          if (viaCurl.cookies) memoryCookies.set(host, viaCurl.cookies);
-          if (viaCurl.status === 429 || viaCurl.status >= 500) throw new Error(`HTTP ${viaCurl.status}`);
-          noteSuccess(host);
-          return viaCurl;
-        } catch (curlErr) {
-          lastError = curlErr;
-          noteFailure(host);
-          const wait = Math.min(4_000, 250 * 2 ** attempt) + Math.floor(Math.random() * 150);
-          await new Promise((resolve) => setTimeout(resolve, wait));
+        if (canCurl && left() > 1_000) {
+          try {
+            const viaCurl = await curlGet(url, headers, host, Math.min(CURL_TIMEOUT_MS, left()));
+            if (viaCurl.status === 429 || viaCurl.status >= 500) throw new Error(`HTTP ${viaCurl.status}`);
+            noteSuccess(host);
+            return viaCurl;
+          } catch (curlErr) {
+            lastError = curlErr;
+          }
         }
+        noteFailure(host);
+        const wait = Math.min(4_000, 250 * 2 ** attempt) + Math.floor(Math.random() * 150);
+        if (left() <= wait + 500) break;
+        await new Promise((resolve) => setTimeout(resolve, wait));
       }
     }
-    throw lastError instanceof Error ? lastError : new Error("upstream failed");
+    throw lastError instanceof Error ? lastError : new Error(`upstream timeout: ${host}`);
   });
 }
 
-async function curlGet(url: string, headers: Record<string, string>): Promise<HttpResult> {
+async function curlGet(url: string, headers: Record<string, string>, host: string, timeoutMs: number): Promise<HttpResult> {
+  const jar = path.join(os.tmpdir(), `ocls-jar-${process.pid}-${randomUUID()}.txt`);
+  const cookie = memoryCookies.get(host);
   const args = [
     "-sL",
     "--compressed",
     "--max-time",
-    "6",
+    String(Math.max(1, Math.floor(timeoutMs / 1000))),
     "-c",
-    JAR_PATH,
-    "-b",
-    JAR_PATH,
+    jar,
+    ...(cookie ? ["-b", cookie] : []),
     "-w",
     "\n__HTTP_STATUS__:%{http_code}",
     "-A",
@@ -170,37 +195,43 @@ async function curlGet(url: string, headers: Record<string, string>): Promise<Ht
   }
   args.push(url);
 
-  const { stdout, code } = await execCurl(args);
-  if (code !== 0) {
-    throw new Error(`curl failed (${code}) for ${url}`);
-  }
-
-  const marker = "\n__HTTP_STATUS__:";
-  const idx = stdout.lastIndexOf(marker);
-  const status = idx >= 0 ? Number(stdout.slice(idx + marker.length).trim()) : 0;
-  const body = idx >= 0 ? stdout.slice(0, idx) : stdout;
-
-  let cookies = "";
   try {
-    if (fs.existsSync(JAR_PATH)) {
-      cookies = fs
-        .readFileSync(JAR_PATH, "utf8")
-        .split("\n")
-        .filter((l) => l && !l.startsWith("#"))
-        .map((l) => l.split("\t"))
-        .filter((p) => p.length >= 7)
-        .map((p) => `${p[5]}=${p[6]}`)
-        .join("; ");
+    const { stdout, code } = await execCurl(args);
+    if (code !== 0) {
+      throw new Error(`curl failed (${code}) for ${host}`);
     }
-  } catch {
-    /* ignore */
-  }
 
-  return {
-    status: Number.isFinite(status) ? status : 0,
-    body,
-    cookies,
-  };
+    const marker = "\n__HTTP_STATUS__:";
+    const idx = stdout.lastIndexOf(marker);
+    const status = idx >= 0 ? Number(stdout.slice(idx + marker.length).trim()) : 0;
+    const body = idx >= 0 ? stdout.slice(0, idx) : stdout;
+
+    // Keep what the server set on this call, on top of what the host already had.
+    const merged = new Map<string, string>();
+    for (const pair of (cookie ?? "").split(";")) {
+      const [name, ...rest] = pair.trim().split("=");
+      if (name) merged.set(name, rest.join("="));
+    }
+    try {
+      for (const line of fs.readFileSync(jar, "utf8").split("\n")) {
+        if (!line || (line.startsWith("#") && !line.startsWith("#HttpOnly_"))) continue;
+        const parts = line.split("\t");
+        if (parts.length >= 7) merged.set(parts[5]!, parts[6]!.trim());
+      }
+    } catch {
+      /* no jar written: no new cookies */
+    }
+    const cookies = [...merged].map(([name, value]) => `${name}=${value}`).join("; ");
+    if (cookies) memoryCookies.set(host, cookies);
+
+    return {
+      status: Number.isFinite(status) ? status : 0,
+      body,
+      cookies,
+    };
+  } finally {
+    fs.rm(jar, { force: true }, () => undefined);
+  }
 }
 
 export async function httpsGetJson<T>(

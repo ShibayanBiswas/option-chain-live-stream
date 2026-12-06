@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createStreamHub, type BookParams, type HubDeps } from "./stream-hub";
 import type { OptionTick } from "./nse-ws";
@@ -46,14 +46,15 @@ const until = async (cond: () => boolean, ms = 2_000) => {
   }
 };
 
-function harness(opts: { marketOpen?: boolean; exchange?: "NSE" | "BSE"; fail?: boolean } = {}) {
+function harness(opts: { marketOpen?: boolean; exchange?: "NSE" | "BSE"; fail?: boolean; expiry?: { value: string } } = {}) {
   const calls: BookParams[] = [];
   const sockets: Array<{ readyState: number; closed: boolean; tick: (t: OptionTick) => void; close(): void }> = [];
   const deps: HubDeps = {
     load: async (params) => {
       calls.push(params);
       if (opts.fail) throw new Error("HTTP 403: Access Denied");
-      return book(calls.length, opts.marketOpen ?? true, opts.exchange);
+      const next = book(calls.length, opts.marketOpen ?? true, opts.exchange);
+      return opts.expiry ? { ...next, expiry: opts.expiry.value, expiries: [opts.expiry.value] } : next;
     },
     openSocket: (_symbol, _expiry, onTick, onStatus) => {
       const socket = {
@@ -187,5 +188,37 @@ describe("shared stream hub", () => {
     expect(sockets[0]!.closed).toBe(false);
     s.unsubscribe();
     expect(sockets[0]!.closed).toBe(true);
+  });
+
+  it("leaves websocket mode and sends the whole book when the expiry changes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T15:20:00+05:30"));
+    try {
+      const expiry = { value: "10 Dec 2026" };
+      const { hub, sockets } = harness({ exchange: "NSE", expiry });
+      const NIFTY = { symbol: "NIFTY", exchange: "NSE", segment: "INDEX" };
+      const v = viewer();
+      const s = hub.subscribe(NIFTY, v.send, v.onFail);
+      await until(() => sockets.length === 1 && v.count("socket") === 1);
+      const old = sockets[0]!;
+      old.tick({ strike: 80_000, timestamp: "2026-12-10T15:20:30+05:30", ce: { lastPrice: 555 } });
+      expect(v.count("patch")).toBeGreaterThan(0);
+      // Let the socket's grace wait finish, so the feed is driving the book from the socket.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      // The contract refresh after the roll answers with the next expiry.
+      expiry.value = "17 Dec 2026";
+      vi.setSystemTime(new Date("2026-12-10T15:31:00+05:30"));
+      await until(() => v.events.some((e) => e.event === "chain" && (e.data as OptionChainSnapshot).expiry === "17 Dec 2026"));
+      expect(old.closed).toBe(true);
+      const last = v.events.filter((e) => e.event === "chain").at(-1)!.data as OptionChainSnapshot;
+      expect(last.feed).toBe("polling");
+      // A late frame from the old expiry's socket is dropped.
+      const before = v.events.length;
+      old.tick({ strike: 80_000, timestamp: "2026-12-10T15:31:05+05:30", ce: { lastPrice: 999 } });
+      expect(v.events.slice(before).some((e) => e.event === "patch")).toBe(false);
+      s.unsubscribe();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

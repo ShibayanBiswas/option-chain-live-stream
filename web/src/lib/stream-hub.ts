@@ -8,6 +8,7 @@ import type { OptionChainSnapshot } from "./types";
  * Every `/api/stream` connection for the same symbol, expiry, exchange and segment subscribes
  * to it. A subscriber first gets the current book as `chain`, then the same `patch`, `socket`
  * and `notice` events every other subscriber gets. The poller stops when the last one leaves.
+ * Callers pass resolved params (src/lib/chain-service.ts resolveChainParams), so keys are canonical.
  */
 
 export type BookParams = { symbol: string; expiry?: string; exchange?: string; segment?: string };
@@ -24,7 +25,8 @@ export type HubDeps = {
     onStatus: (state: SocketState) => void,
   ) => Socket;
   publicError: (err: unknown) => string;
-  sleep?: (ms: number) => Promise<void>;
+  /** Resolves after `ms`, or at once when `signal` aborts. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 };
 
 type Subscriber = { send: Send; onFail: (err: unknown) => void; joined: boolean };
@@ -39,6 +41,7 @@ type Feed = {
   socketState: SocketState | null;
   pulls: number;
   stopped: boolean;
+  halt: AbortController;
 };
 
 export type Subscription = {
@@ -51,14 +54,29 @@ const SOCKET_GRACE_MS = 2_500;
 const SOCKET_RETRY_MS = 50_000;
 const CONTRACT_PULL_MS = 30_000;
 const SESSION_CHECK_MS = 60_000;
+/** Feeds are per listed book and expiry, so this is only a guard. */
+const MAX_FEEDS = 64;
 
 export function bookKey(params: BookParams): string {
   return [params.exchange ?? "", params.segment ?? "", params.symbol, params.expiry ?? ""].join("|").toUpperCase();
 }
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 export function createStreamHub(deps: HubDeps) {
   const feeds = new Map<string, Feed>();
-  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const sleep = deps.sleep ?? abortableSleep;
 
   const deliver = (sub: Subscriber, event: string, data: unknown) => {
     try {
@@ -81,6 +99,7 @@ export function createStreamHub(deps: HubDeps) {
 
   const stop = (feed: Feed) => {
     feed.stopped = true;
+    feed.halt.abort();
     if (feeds.get(feed.key) === feed) feeds.delete(feed.key);
     feed.socket?.close();
     feed.socket = null;
@@ -88,6 +107,7 @@ export function createStreamHub(deps: HubDeps) {
 
   async function run(feed: Feed) {
     const nse = (feed.params.exchange ?? "NSE").toUpperCase() !== "BSE";
+    const pause = (ms: number) => sleep(ms, feed.halt.signal);
     let usingSocket = false;
     let stamp = "";
     let lastSessionCheck = 0;
@@ -99,22 +119,36 @@ export function createStreamHub(deps: HubDeps) {
       return deps.load(feed.params);
     };
 
-    const pull = async () => {
-      const loaded = await load();
-      const current = feed.snapshot;
-      const live = usingSocket && current?.feed === "websocket";
-      const next: OptionChainSnapshot =
-        live && current
-          ? { ...overlayContractFields(current, loaded), feed: "websocket" }
-          : { ...loaded, feed: "polling" };
-      feed.marketOpen = loaded.marketOpen;
+    /** Back to the chain API: the socket's expiry is no longer the book's, or the session closed. */
+    const leaveSocket = () => {
+      usingSocket = false;
+      const socket = feed.socket;
+      feed.socket = null;
+      feed.socketState = null;
+      socket?.close();
+    };
+
+    const show = (current: OptionChainSnapshot | null, next: OptionChainSnapshot) => {
       const event = nextStreamEvent(current, next, false);
       feed.snapshot = next;
       stamp = next.timestamp;
-      if (current) {
-        if (event.type === "chain") broadcast(feed, "chain", event.snapshot);
-        if (event.type === "patch") broadcast(feed, "patch", event.patch);
+      if (!current) return;
+      if (event.type === "chain") broadcast(feed, "chain", event.snapshot);
+      if (event.type === "patch") broadcast(feed, "patch", event.patch);
+    };
+
+    /** A chain refresh. While the socket drives the book, only open interest and IV are taken from it. */
+    const refresh = (current: OptionChainSnapshot | null, loaded: OptionChainSnapshot) => {
+      feed.marketOpen = loaded.marketOpen;
+      const sameBook = current != null && current.expiry === loaded.expiry && loaded.marketOpen;
+      if (usingSocket && current?.feed === "websocket" && sameBook) {
+        show(current, { ...overlayContractFields(current, loaded), feed: "websocket" });
+        return;
       }
+      if (usingSocket || feed.socket) {
+        if (!sameBook) leaveSocket();
+      }
+      show(current, { ...loaded, feed: "polling" });
     };
 
     const trySocket = async () => {
@@ -124,7 +158,8 @@ export function createStreamHub(deps: HubDeps) {
         feed.params.symbol,
         expiry,
         (tick) => {
-          if (feed.stopped || !feed.snapshot) return;
+          // Frames from a socket that was replaced, or for an expiry the book has left, are dropped.
+          if (feed.stopped || feed.socket !== socket || !feed.snapshot || feed.snapshot.expiry !== expiry) return;
           const applied = applyOptionTick(feed.snapshot, tick);
           if (!applied) return;
           usingSocket = true;
@@ -142,28 +177,26 @@ export function createStreamHub(deps: HubDeps) {
           });
         },
         (state) => {
-          if (feed.socket === socket) feed.socketState = state;
+          const current = feed.socket === socket;
+          if (current) feed.socketState = state;
+          // Viewers hear the close of a socket the feed has just left too, so their chip stops saying WebSocket.
           broadcast(feed, "socket", { state });
-          if (state === "error" || state === "closed") {
+          if (current && (state === "error" || state === "closed")) {
             usingSocket = false;
-            if (feed.socket === socket) {
-              feed.socket = null;
-              feed.socketState = null;
-            }
+            feed.socket = null;
+            feed.socketState = null;
           }
         },
       );
       feed.socket = socket;
-      await sleep(SOCKET_GRACE_MS);
+      await pause(SOCKET_GRACE_MS);
       if (feed.socket === socket && (feed.stopped || !socketShouldStay(socket.readyState, usingSocket))) {
-        socket.close();
-        feed.socket = null;
-        feed.socketState = null;
+        leaveSocket();
       }
     };
 
     try {
-      await pull();
+      refresh(null, await load());
     } catch (err) {
       for (const sub of [...feed.subscribers]) {
         if (sub.joined) continue;
@@ -182,16 +215,10 @@ export function createStreamHub(deps: HubDeps) {
       if (usingSocket && feed.snapshot) {
         if (Date.now() - lastContractPull >= CONTRACT_PULL_MS) {
           const fresh = await load().catch(() => null);
-          if (fresh && feed.snapshot && !feed.stopped) {
-            const merged: OptionChainSnapshot = { ...overlayContractFields(feed.snapshot, fresh), feed: "websocket" };
-            const event = nextStreamEvent(feed.snapshot, merged, false);
-            feed.snapshot = merged;
-            feed.marketOpen = fresh.marketOpen;
-            if (event.type === "patch") broadcast(feed, "patch", event.patch);
-          }
+          if (fresh && feed.snapshot && !feed.stopped) refresh(feed.snapshot, fresh);
           lastContractPull = Date.now();
         }
-        await sleep(500);
+        await pause(500);
         continue;
       }
       if (nse && feed.marketOpen && !feed.socket && Date.now() - lastSocketTry >= SOCKET_RETRY_MS) {
@@ -201,20 +228,29 @@ export function createStreamHub(deps: HubDeps) {
       }
       const previousStamp = stamp;
       if (!feed.marketOpen && Date.now() - lastSessionCheck < SESSION_CHECK_MS) {
-        await sleep(10_000);
+        await pause(10_000);
         continue;
       }
       if (feed.stopped) break;
-      await pull().catch((err) => broadcast(feed, "notice", { message: deps.publicError(err) }));
+      try {
+        const loaded = await load();
+        if (!feed.stopped) refresh(feed.snapshot, loaded);
+      } catch (err) {
+        broadcast(feed, "notice", { message: deps.publicError(err) });
+      }
       lastSessionCheck = Date.now();
       const unchanged = previousStamp !== "" && stamp === previousStamp;
-      await sleep(feed.marketOpen ? (unchanged ? 3_000 : 500) : 10_000);
+      await pause(feed.marketOpen ? (unchanged ? 3_000 : 500) : 10_000);
     }
   }
 
   function subscribe(params: BookParams, send: Send, onFail: (err: unknown) => void): Subscription {
     const key = bookKey(params);
     let feed = feeds.get(key);
+    if (!feed && feeds.size >= MAX_FEEDS) {
+      queueMicrotask(() => onFail(new Error("too many books streaming in this instance")));
+      return { state: () => ({ marketOpen: false, latencyMs: null }), unsubscribe: () => undefined };
+    }
     if (!feed) {
       feed = {
         key,
@@ -226,6 +262,7 @@ export function createStreamHub(deps: HubDeps) {
         socketState: null,
         pulls: 0,
         stopped: false,
+        halt: new AbortController(),
       };
       feeds.set(key, feed);
       const started = feed;

@@ -83,6 +83,11 @@ await check("ANANDRATHI NSE chain", async () => {
   assert(Array.isArray(json.rows) && json.rows.length > 0, "no equity rows");
 });
 
+await check("unlisted expiry is a 400", async () => {
+  const { status } = await get("/api/chain?symbol=NIFTY&exchange=NSE&segment=INDEX&expiry=garbage");
+  assert(status === 400, `expected 400, got ${status}`);
+});
+
 await check("SENSEX chain when BSE reachable", async () => {
   const { ok, status, json } = await get("/api/chain?symbol=SENSEX&exchange=BSE&segment=INDEX");
   if (status === 502 || status === 403) {

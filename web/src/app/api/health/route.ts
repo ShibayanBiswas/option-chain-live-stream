@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { chainCacheStats } from "@/lib/chain-cache";
-import { hostBreaker } from "@/lib/http";
+import { curlAvailable, hostBreaker } from "@/lib/http";
 import { getNseMarketStatus } from "@/lib/nse";
 import { streamHub } from "@/lib/stream-hub";
 
@@ -20,17 +20,19 @@ export async function GET() {
       cache: chainCacheStats(),
       // One entry per book being streamed in this instance: viewers sharing it and upstream pulls so far.
       streams: streamHub().stats(),
+      // Whether this runtime can fall back to curl when undici is reset.
+      curl: await curlAvailable(),
       breakers: {
         nse: hostBreaker("www.nseindia.com"),
         bse: hostBreaker("api.bseindia.com"),
       },
     });
-  } catch (err) {
+  } catch {
     return NextResponse.json(
       {
         ok: false,
         latencyMs: Date.now() - started,
-        error: err instanceof Error ? err.message : "health failed",
+        error: "Exchange status unavailable",
       },
       { status: 503 },
     );

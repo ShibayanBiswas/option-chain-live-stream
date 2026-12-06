@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { loadOptionChain, publicChainError } from "@/lib/chain-service";
+import { ChainRequestError, loadOptionChain, publicChainError } from "@/lib/chain-service";
 import { assertChainSnapshot } from "@/lib/schema";
 
 export const runtime = "nodejs";
@@ -25,8 +25,8 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch (err) {
-    const message = publicChainError(err);
-    const status = message === "Chain unavailable" ? 503 : 502;
-    return NextResponse.json({ error: message }, { status });
+    // An unknown name or unlisted expiry is the caller's; anything else is upstream.
+    const status = err instanceof ChainRequestError ? 400 : 503;
+    return NextResponse.json({ error: publicChainError(err) }, { status });
   }
 }

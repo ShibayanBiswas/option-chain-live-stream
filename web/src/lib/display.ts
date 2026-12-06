@@ -79,11 +79,6 @@ const TAPE_ALIASES: Record<string, string> = {
   SENSEX50: "SX50",
 };
 
-export function canonicalTapeSymbol(symbol: string): string {
-  const key = symbol.replace(/[^A-Z0-9]/gi, "").toUpperCase();
-  return TAPE_ALIASES[key] ?? key;
-}
-
 export function matchTape<T extends { symbol: string; exchange?: string }>(
   symbol: string,
   quotes: T[],
@@ -183,9 +178,9 @@ export function upcomingExpiries(expiries: string[], count: number, now = new Da
   return pool.slice(0, n);
 }
 
+/** Expiries that still trade, nearest first. None left means none: never an expired one. */
 function liveExpiries(expiries: string[], now: Date): string[] {
-  const live = expiries.filter((raw) => isListedExpiryLive(raw, now));
-  const pool = (live.length > 0 ? live : expiries).slice();
+  const pool = expiries.filter((raw) => isListedExpiryLive(raw, now));
   pool.sort((a, b) => {
     const da = describeExpiry(a, now)?.date.getTime() ?? 0;
     const db = describeExpiry(b, now)?.date.getTime() ?? 0;

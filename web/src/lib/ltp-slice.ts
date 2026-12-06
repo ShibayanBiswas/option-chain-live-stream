@@ -62,6 +62,19 @@ export function diffLtpSlice(prev: LtpSlice, next: LtpSlice): LtpPatch | null {
   return { expiry: next.expiry, timestamp: next.timestamp, spot: next.spot, cells };
 }
 
+/**
+ * First slice of an expiry, or a slice for a different expiry than the one on screen, goes out whole.
+ * A patch cannot carry an expiry change, so sending one would freeze or mislabel the column.
+ */
+export function nextSliceEvent(
+  prev: LtpSlice | null,
+  next: LtpSlice,
+): { type: "slice"; slice: LtpSlice } | { type: "patch"; patch: LtpPatch } | { type: "idle" } {
+  if (!prev || prev.expiry !== next.expiry) return { type: "slice", slice: next };
+  const patch = diffLtpSlice(prev, next);
+  return patch ? { type: "patch", patch } : { type: "idle" };
+}
+
 export function applyLtpPatch(slice: LtpSlice, patch: LtpPatch): LtpSlice {
   const rows = slice.rows.map((row) => ({ ...row }));
   const byStrike = new Map(rows.map((row) => [row.strike, row]));
